@@ -15,6 +15,7 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextDirectionHeuristics;
 import android.text.TextPaint;
+import android.text.TextUtils;
 import android.text.style.CharacterStyle;
 import android.text.style.MetricAffectingSpan;
 import android.text.style.ReplacementSpan;
@@ -29,20 +30,20 @@ public final class BidiStyle {
     private static final int RTL = 2;
     private static final int CONTENT = 3;
     // Internal marker, normalized to Compose Content before intrinsic measurement.
-    private static final int CONTENT_WITH_MENTIONS = 6;
+    private static final int CONTENT_WITH_NAMES = 6;
     private static final String HANDLE = "@[A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?";
     private static final Pattern LEADING_MENTIONS = Pattern.compile(
             "(?:[\\p{Cf}\\p{Zs}\\t]*" + HANDLE + "[\\p{Cf}]*[\\p{Zs}\\t,،:;؛.!?؟]+)+");
     private static final Pattern ACCOUNT_NAME = Pattern.compile("(?<![\\p{L}\\p{N}_.@])" + HANDLE);
-    private static final Pattern LEADING_LATIN_WORD = Pattern.compile("[\\p{Zs}\\t]*[A-Za-z][A-Za-z0-9_-]*[\\p{Zs}\\t]+");
+    private static final Pattern LEADING_LATIN_WORD = Pattern.compile("[\\p{Zs}\\t]*([A-Za-z][A-Za-z0-9_-]*)[\\p{Zs}\\t]+");
 
     private BidiStyle() {}
 
-    public static Object comment(CharSequence text, Object style) {
+    public static Object comment(Object style) {
         Context context = Utils.getContext();
         if (context == null) return style;
         int side = context.getResources().getConfiguration().getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? 2 : 1;
-        return withContentDirection(style, side, ACCOUNT_NAME.matcher(text).find() ? CONTENT_WITH_MENTIONS : CONTENT);
+        return withContentDirection(style, side, CONTENT_WITH_NAMES);
     }
 
     public static Object composer(Object style, Object state) {
@@ -74,14 +75,15 @@ public final class BidiStyle {
     }
 
     public static int layoutDirection(int direction) {
-        return direction == CONTENT_WITH_MENTIONS ? CONTENT : direction;
+        return direction == CONTENT_WITH_NAMES ? CONTENT : direction;
     }
 
-    public static CharSequence layoutMentions(Object style, CharSequence text) {
-        return textDirection(style) == CONTENT_WITH_MENTIONS ? isolateMentions(text) : text;
+    public static CharSequence layoutNames(Object style, CharSequence text) {
+        return textDirection(style) == CONTENT_WITH_NAMES ? isolateNames(text) : text;
     }
 
-    private static CharSequence isolateMentions(CharSequence text) {
+    /** Keeps mentions, and a Latin name that opens an RTL sentence, from deciding or breaking the text direction. */
+    private static CharSequence isolateNames(CharSequence text) {
         // Builders are updated in place because their callers can keep a reference to them.
         Spannable layoutText = text instanceof SpannableStringBuilder ? (Spannable) text : null;
         Matcher prefix = LEADING_MENTIONS.matcher(text);
@@ -96,23 +98,30 @@ public final class BidiStyle {
             int bodyStart = prefix.lookingAt() ? prefix.end() : start;
             // An opening isolate would hide the paragraph's text from the first-strong check.
             while (bodyStart < end && Character.getType(text.charAt(bodyStart)) == Character.FORMAT) bodyStart++;
-            if (TextDirectionHeuristics.FIRSTSTRONG_LTR.isRtl(text, bodyStart, end - bodyStart)) {
-                mentions.region(start, end);
-                while (mentions.find()) {
-                    if (layoutText == null) layoutText = new SpannableString(text);
-                    if (layoutText.getSpans(mentions.start(), mentions.end(), ReplacementSpan.class).length == 0) {
-                        // Android sees each mention as a neutral object for paragraph direction.
-                        // The span draws the original characters as a single LTR run.
-                        layoutText.setSpan(new MentionSpan(), mentions.start(), mentions.end(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    }
+            boolean opensWithName = messageDirection(TextUtils.substring(text, bodyStart, end)) == RTL;
+            if (opensWithName || TextDirectionHeuristics.FIRSTSTRONG_LTR.isRtl(text, bodyStart, end - bodyStart)) {
+                if (opensWithName) {
+                    Matcher name = LEADING_LATIN_WORD.matcher(text).region(bodyStart, end);
+                    if (name.lookingAt()) layoutText = isolate(layoutText, text, name.start(1), name.end(1));
                 }
+                mentions.region(start, end);
+                while (mentions.find()) layoutText = isolate(layoutText, text, mentions.start(), mentions.end());
             }
             start = end + 1;
         }
         return layoutText == null ? text : layoutText;
     }
 
-    private static final class MentionSpan extends ReplacementSpan {
+    private static Spannable isolate(Spannable layoutText, CharSequence text, int start, int end) {
+        if (layoutText == null) layoutText = new SpannableString(text);
+        if (layoutText.getSpans(start, end, ReplacementSpan.class).length > 0) return layoutText;
+        // Android sees the name as a neutral object for paragraph direction.
+        // The span draws the original characters as a single LTR run.
+        layoutText.setSpan(new NameSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return layoutText;
+    }
+
+    private static final class NameSpan extends ReplacementSpan {
         @Override
         public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt metrics) {
             return (int) Math.ceil(paint.measureText(text, start, end));
@@ -142,8 +151,8 @@ public final class BidiStyle {
      */
     public static Object message(Object style, Object localStyle, CharSequence text) {
         int direction = messageDirection(text);
-        if (direction == CONTENT && text != null && ACCOUNT_NAME.matcher(text).find()) {
-            direction = CONTENT_WITH_MENTIONS;
+        if (text != null && ACCOUNT_NAME.matcher(text).find()) {
+            direction = CONTENT_WITH_NAMES;
         }
         // Quoted messages share this renderer and can inherit a fixed direction.
         return withContentDirection(style == null ? localStyle : style, 0, direction, true);
@@ -151,7 +160,7 @@ public final class BidiStyle {
 
     /** Comments drawn by Litho resolve their direction from the first strong character of this text. */
     public static Object commentText(Object text) {
-        return text instanceof CharSequence ? isolateMentions((CharSequence) text) : text;
+        return text instanceof CharSequence ? isolateNames((CharSequence) text) : text;
     }
 
     private static Object withContentDirection(Object style, int defaultAlignment, int direction) {

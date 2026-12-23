@@ -188,12 +188,17 @@ private fun connectTextStyle(paragraph: FieldReference, direction: FieldReferenc
     )
 }
 
-/** Lets the helper read the draft: the message box state holds an editor with one method that returns its text. */
-private fun connectMessageBox(state: String) {
-    val (editor, text) = classDefBy(state).instanceFields.filter { it.type.startsWith("LX/") }.mapNotNull { field ->
-        classDefBy(field.type).virtualMethods
-            .filter { it.returnType == CHAR_SEQUENCE && it.parameterTypes.isEmpty() }
-            .singleOrNull()?.let { field to it }
+/**
+ * Lets the helper read the draft: the message box state holds an editor with one method that returns its text.
+ * Returns the position of the state in [types].
+ */
+private fun connectMessageBox(types: List<String>): Int {
+    val (parameter, editor, text) = types.withIndex().filter { it.value.startsWith("LX/") }.flatMap { (index, type) ->
+        classDefBy(type).instanceFields.filter { it.type.startsWith("LX/") }.mapNotNull { field ->
+            classDefBy(field.type).virtualMethods
+                .filter { it.returnType == CHAR_SEQUENCE && it.parameterTypes.isEmpty() }
+                .singleOrNull()?.let { Triple(index, field, it) }
+        }
     }.singleOrNull() ?: throw PatchException("Message box text not found")
     replaceHelper(
         "draftText", parameters = 1, locals = 0,
@@ -202,13 +207,14 @@ private fun connectMessageBox(state: String) {
             const/4 p0, 0x0
             return-object p0
             :read
-            check-cast p0, $state
+            check-cast p0, ${types[parameter]}
             ${editor.read("p0", "p0")}
             invoke-virtual { p0 }, $text
             move-result-object p0
             return-object p0
         """,
     )
+    return parameter
 }
 
 @Suppress("unused")
@@ -237,7 +243,7 @@ val bidiPatch = patch(
             """
                 move-object/from16 t0, v$styleParameter
                 move-object/from16 t1, v$textRegister
-                invoke-static { t0, t1 }, $HELPER->layoutMentions(Ljava/lang/Object;$CHAR_SEQUENCE)$CHAR_SEQUENCE
+                invoke-static { t0, t1 }, $HELPER->layoutNames(Ljava/lang/Object;$CHAR_SEQUENCE)$CHAR_SEQUENCE
                 move-result-object v$textRegister
             """,
         )
@@ -267,12 +273,14 @@ val bidiPatch = patch(
             .singleOrNull() ?: throw PatchException("Comment text call not found")
         val commentTypes = commentCall.getReference<MethodReference>()!!.types()
         val commentStyleParameter = commentTypes.indexOf(textStyle)
-        val annotatedString = commentTypes[commentStyleParameter - 1]
+        val annotatedString = commentTypes.getOrNull(commentStyleParameter - 1)
+            ?.takeIf { it.startsWith("LX/") && CHAR_SEQUENCE in classDefBy(it).interfaces }
+            ?: throw PatchException("Annotated text type not found")
         val commentStyle = commentCall.firstRegister + commentTypes.registerOffset(commentStyleParameter)
         comment.addInstructions(
             commentIndex,
             """
-                invoke-static/range { v${commentStyle - 1} .. v$commentStyle }, $HELPER->comment(${CHAR_SEQUENCE}Ljava/lang/Object;)Ljava/lang/Object;
+                invoke-static/range { v$commentStyle .. v$commentStyle }, $HELPER->comment(Ljava/lang/Object;)Ljava/lang/Object;
                 move-result-object v$commentStyle
                 check-cast v$commentStyle, $textStyle
             """,
@@ -302,23 +310,28 @@ val bidiPatch = patch(
             messageCalls.asReversed().forEach { (index, call) ->
                 val reference = call.getReference<MethodReference>()!!
                 val types = reference.types()
-                val renderer = mutableClassDefBy(reference.definingClass).methods.first {
+                val renderer = classDefBy(reference.definingClass).methods.firstOrNull {
                     it.name == reference.name && it.parameterTypes.map(CharSequence::toString) == types
-                }.instructions.toList()
+                }?.implementation?.instructions?.toList() ?: throw PatchException("Message renderer not found")
 
                 // The renderer reads its default style when a bit of the last int argument is set:
                 // and-int/lit16 bit, if-eqz, sget-object local, invoke-interface composer.consume(local).
-                val localIndex = renderer.indices.first {
-                    renderer[it].opcode == Opcode.SGET_OBJECT && renderer.getOrNull(it + 3)?.opcode == Opcode.CHECK_CAST &&
-                        renderer[it + 3].getReference<TypeReference>()?.type == textStyle
-                }
-                val styleBit = (renderer[localIndex - 2] as NarrowLiteralInstruction).narrowLiteral
-                val local = renderer[localIndex].getReference<FieldReference>()
-                val consume = renderer[localIndex + 1].getReference<MethodReference>()
+                val defaultStyle = renderer.windowed(6).firstOrNull { code ->
+                    val (mask, skip, local, consume) = code
+                    val cast = code.last()
+                    mask.opcode == Opcode.AND_INT_LIT16 && skip.opcode == Opcode.IF_EQZ &&
+                        local.opcode == Opcode.SGET_OBJECT && consume.opcode == Opcode.INVOKE_INTERFACE &&
+                        consume.getReference<MethodReference>()?.definingClass == types.first() &&
+                        cast.opcode == Opcode.CHECK_CAST && cast.getReference<TypeReference>()?.type == textStyle
+                } ?: throw PatchException("Default message style not found")
+                val styleBit = (defaultStyle[0] as NarrowLiteralInstruction).narrowLiteral
+                val local = defaultStyle[2].getReference<FieldReference>()
+                val consume = defaultStyle[3].getReference<MethodReference>()
 
                 val first = call.firstRegister
                 val style = first + types.registerOffset(types.indexOf(textStyle))
-                val textParameter = types.indexOf(annotatedString).takeIf { it >= 0 } ?: types.indexOf(STRING)
+                val textParameter = listOf(annotatedString, STRING).map(types::indexOf).firstOrNull { it >= 0 }
+                    ?: throw PatchException("Message text not found")
                 val text = first + types.registerOffset(textParameter)
                 val mask = first + types.registerOffset(types.lastIndexOf("I"))
                 message.addInstructions(
@@ -347,12 +360,12 @@ val bidiPatch = patch(
             val types = call.getReference<MethodReference>()!!.types()
             val styleParameterIndex = types.indexOf(textStyle)
             val style = call.firstRegister + types.registerOffset(styleParameterIndex)
-            connectMessageBox(types[styleParameterIndex + 2])
+            val state = call.firstRegister + types.registerOffset(connectMessageBox(types))
             match.method.addInstructions(
                 index,
                 """
                     move-object/from16 t0, v$style
-                    move-object/from16 t1, v${style + 2}
+                    move-object/from16 t1, v$state
                     invoke-static { t0, t1 }, $HELPER->composer(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
                     move-result-object v$style
                     check-cast v$style, $textStyle
